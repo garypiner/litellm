@@ -23,6 +23,7 @@ use litellm_llms_types::formats::decisions::{
 };
 use litellm_llms_types::headers::{ProviderSpecificHeader, ProviderSpecificHeaders};
 use litellm_model_catalog::Catalog;
+use litellm_python_compat::repr::float_repr;
 use litellm_router_core::{Attempt, Deployment, Op};
 use serde_json::{Map, Value};
 
@@ -488,9 +489,12 @@ impl<H: Host, F: Format> Endpoint for DecisionsAttempt<'_, H, F> {
     }
 
     fn render(output: DecisionsReply, reported: ReportedModel<'_>) -> Result<Response, Error> {
+        let stated = output
+            .provider_cost
+            .map(|cost| [("llm_provider-x-litellm-response-cost", float_repr(cost))]);
         Ok(match reported.complete(output.body) {
-            DecisionsResponseBody::SystemOne(body) => Json(body).into_response(),
-            DecisionsResponseBody::OpenAi(body) => Json(body).into_response(),
+            DecisionsResponseBody::SystemOne(body) => (stated, Json(body)).into_response(),
+            DecisionsResponseBody::OpenAi(body) => (stated, Json(body)).into_response(),
         })
     }
 }
