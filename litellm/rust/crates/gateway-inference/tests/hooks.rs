@@ -126,6 +126,14 @@ impl Callback for Recording {
         if let Some(Some(class)) = failed_with {
             read.insert("FailedWith".to_owned(), Value::from(class));
         }
+        let usage_extra = litellm_gateway_inference::record::read(|entries| {
+            Some(entries.served_call()?.charge.usage.as_ref()?.extra.clone())
+        });
+        if let Some(Some(extra)) = usage_extra
+            && !extra.is_empty()
+        {
+            read.insert("UsageExtra".to_owned(), Value::Object(extra));
+        }
         self.seen.lock().push((input.hook, Value::Object(read)));
         Box::pin(async move { (self.behavior)(input.hook) })
     }
@@ -213,6 +221,37 @@ async fn a_complete_answer_runs_the_hooks_in_the_proxys_order_and_logs_what_it_u
             Some(ended("success", 108, 14, 100))
         )
     );
+}
+
+#[rstest]
+#[case::systemone(
+    "/v1/systemone",
+    json!({"state": "the ticket", "questions": {"urgent": {"type": "noul", "instructions": "Is it urgent?"}}}),
+    json!({"queries": 2})
+)]
+#[case::openai_whose_usage_has_no_other_members(
+    "/v1/decisions",
+    json!({"input": "the ticket", "questions": [{"type": "predicate", "name": "urgent", "instructions": "Is it urgent?"}]}),
+    Value::Null
+)]
+#[tokio::test]
+async fn a_decisions_call_logs_what_its_answers_usage_holds_beside_the_tokens(
+    #[case] path: &str,
+    #[case] mut body: Value,
+    #[case] expected: Value,
+) {
+    let answer = json!({"answers": {"urgent": {"type": "noul", "noul": 0.8}},
+        "usage": {"input_tokens": 9, "output_tokens": 2, "queries": 2}});
+    let upstream = upstream_returning(ResponseTemplate::new(200).set_body_json(answer)).await;
+    let recording = Recording::silent();
+    body["model"] = json!("public/model");
+
+    let app = app_of("hosted_vllm/judge-1", &upstream, &recording);
+    let response = support::post(app, path, body).await;
+
+    assert_eq!(response.status(), 200);
+    let seen = recording.seen(4).await;
+    assert_eq!(seen.last().unwrap().1["UsageExtra"], expected);
 }
 
 #[rstest]
@@ -426,6 +465,45 @@ async fn a_call_a_pre_call_hook_ends_is_answered_for_it_and_never_reaches_the_pr
 }
 
 /// How the provider fails a call in [`a_call_that_fails_tells_the_failure_hooks_how_it_failed`].
+#[rstest]
+#[case::decisions("/v1/decisions", (true, Some("hosted_vllm/judge-1")))]
+#[case::messages("/v1/messages", (false, None))]
+#[tokio::test]
+async fn a_refused_decisions_call_names_the_only_deployment_of_its_model(
+    #[case] path: &str,
+    #[case] expected: (bool, Option<&str>),
+) {
+    let upstream = upstream_returning(ResponseTemplate::new(200)).await;
+    let app = app_of(
+        "hosted_vllm/judge-1",
+        &upstream,
+        &Recording::with_behavior(refuses),
+    );
+
+    let refused = support::post(
+        app,
+        path,
+        json!({"model": "public/model", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}],
+            "input": "the ticket", "questions": [{"type": "predicate", "name": "urgent", "instructions": "Is it urgent?"}]}),
+    )
+    .await;
+
+    assert_eq!(refused.status(), 429);
+    let told = |name: &str| {
+        refused
+            .headers()
+            .get(name)
+            .map(|value| value.to_str().unwrap())
+    };
+    assert_eq!(
+        (
+            told("x-litellm-model-id").is_some(),
+            told("x-litellm-model-name")
+        ),
+        expected
+    );
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Fails {
     Refusing,

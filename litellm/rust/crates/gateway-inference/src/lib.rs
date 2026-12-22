@@ -9,6 +9,7 @@ mod caching;
 mod checked;
 pub mod client_headers;
 pub mod decisions;
+mod decisions_error;
 mod error;
 mod group_usage;
 mod headers;
